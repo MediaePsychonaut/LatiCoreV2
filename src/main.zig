@@ -22,6 +22,11 @@ const SyncCliArgs = struct {
     db_override: ?[]const u8 = null,
     dry_run: bool = false,
     force_rehash: bool = false,
+    embed: bool = false,
+    lexical_only: bool = false,
+    embed_url: ?[]const u8 = null,
+    embed_model: ?[]const u8 = null,
+    reindex_vectors: bool = false,
 };
 
 const SearchCliArgs = struct {
@@ -30,6 +35,10 @@ const SearchCliArgs = struct {
     project_id: ?[]const u8 = null,
     limit: u32 = 10,
     only_public: bool = false,
+    embed: bool = false,
+    lexical_only: bool = false,
+    embed_url: ?[]const u8 = null,
+    embed_model: ?[]const u8 = null,
 };
 
 const StatusCliArgs = struct {
@@ -82,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "search")) {
-        try runSearchCommand(gpa, arena, init.environ_map, args[2..], out, err_out);
+        try runSearchCommand(gpa, arena, io, init.environ_map, args[2..], out, err_out);
         return;
     }
 
@@ -141,6 +150,26 @@ pub fn resolveVaultPathAlloc(
     return try allocator.dupe(u8, DEFAULT_VAULT_PATH);
 }
 
+/// [INTENT]: Resolves the local embeddings endpoint URL following canonical precedence (`--embed-url` > `LATICORE_EMBED_URL` > `DEFAULT_EMBED_URL`).
+/// [ASSUMES]: `cli_override` and `env_embed_url` are optional UTF-8 slices.
+/// [ASSERTS]: Ignores empty/whitespace overrides and defaults to the loopback `DEFAULT_EMBED_URL`.
+/// [RETURNS]: Resolved endpoint URL slice borrowing from input or static default.
+pub fn resolveEmbedUrl(cli_override: ?[]const u8, env_embed_url: ?[]const u8) []const u8 {
+    if (nonEmpty(cli_override)) |url| return url;
+    if (nonEmpty(env_embed_url)) |url| return url;
+    return indexer.embeddings.DEFAULT_EMBED_URL;
+}
+
+/// [INTENT]: Resolves the embeddings model name following canonical precedence (`--embed-model` > `LATICORE_EMBED_MODEL` > `DEFAULT_EMBED_MODEL`).
+/// [ASSUMES]: `cli_override` and `env_embed_model` are optional UTF-8 slices.
+/// [ASSERTS]: Ignores empty/whitespace overrides and defaults to `DEFAULT_EMBED_MODEL`.
+/// [RETURNS]: Resolved model name slice borrowing from input or static default.
+pub fn resolveEmbedModel(cli_override: ?[]const u8, env_embed_model: ?[]const u8) []const u8 {
+    if (nonEmpty(cli_override)) |model| return model;
+    if (nonEmpty(env_embed_model)) |model| return model;
+    return indexer.embeddings.DEFAULT_EMBED_MODEL;
+}
+
 fn runSyncCommand(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -174,6 +203,24 @@ fn runSyncCommand(
         return err;
     };
 
+    var embed_adapter: ?indexer.embeddings.EmbeddingAdapter = null;
+    if (parsed.embed) {
+        const embed_url = resolveEmbedUrl(parsed.embed_url, env_map.get("LATICORE_EMBED_URL"));
+        const embed_model = resolveEmbedModel(parsed.embed_model, env_map.get("LATICORE_EMBED_MODEL"));
+        var adapter = indexer.embeddings.EmbeddingAdapter.init(.{
+            .endpoint_url = embed_url,
+            .model_name = embed_model,
+            .allow_offline_fallback = true,
+            .require_loopback = true,
+        }) catch |err| {
+            try err_out.print("error: invalid embeddings configuration ({t})\n", .{err});
+            try err_out.flush();
+            return err;
+        };
+        adapter.reset_existing = parsed.reindex_vectors;
+        embed_adapter = adapter;
+    }
+
     var database: storage.db.Database = if (parsed.dry_run)
         storage.db.Database.open(gpa, db_path, .read_only) catch try storage.db.Database.openInMemoryInitialized()
     else blk: {
@@ -185,20 +232,37 @@ fn runSyncCommand(
     };
     defer database.close();
 
-    const report = try indexer.sync.syncVault(&database, gpa, io, .{
+    const changes_before: i32 = c.sqlite3_total_changes(database.handle);
+
+    var sync_opts: indexer.sync.SyncOptions = .{
         .vault_path = vault_path,
         .dry_run = parsed.dry_run,
         .force_rehash = parsed.force_rehash,
-    });
+    };
+    if (embed_adapter != null and !parsed.dry_run) {
+        sync_opts.embed_ctx = &embed_adapter.?;
+        sync_opts.embed_hook = indexer.embeddings.EmbeddingAdapter.syncHook;
+    }
+
+    var report = try indexer.sync.syncVault(&database, gpa, io, sync_opts);
+
+    if (embed_adapter) |*adapter| {
+        if (!parsed.dry_run and !adapter.offline_tripped) {
+            const backfilled = try adapter.embedMissingChunks(&database, gpa, io);
+            report.vectors_written += backfilled;
+            report.sqlite_total_changes_delta = c.sqlite3_total_changes(database.handle) - changes_before;
+        }
+    }
 
     try out.print(
-        "sync: ok (dry_run={}, force_rehash={}, vault={s}, db={s})\n" ++
+        "sync: ok (dry_run={}, force_rehash={}, embed={}, vault={s}, db={s})\n" ++
             "files: scanned={d}, unchanged_fast={d}, unchanged_hash={d}, upserted={d}, deleted={d}\n" ++
             "writes: chunks={d}, vectors={d}, edges={d}, traces={d}, sqlite_changes_delta={d}\n" ++
             "elapsed_ms: {d}\n",
         .{
             parsed.dry_run,
             parsed.force_rehash,
+            parsed.embed,
             vault_path,
             db_path,
             report.files_scanned,
@@ -220,6 +284,7 @@ fn runSyncCommand(
 fn runSearchCommand(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
+    io: std.Io,
     env_map: *const std.process.Environ.Map,
     cmd_args: []const []const u8,
     out: *std.Io.Writer,
@@ -247,28 +312,55 @@ fn runSearchCommand(
     var database = try storage.db.Database.open(gpa, db_path, .read_only);
     defer database.close();
 
+    var query_vec: [types.EMBEDDING_DIM]f32 = undefined;
+    var active_mode: types.SearchMode = .lexical;
+    var query_embedding_ptr: ?*const [types.EMBEDDING_DIM]f32 = null;
+
+    if (parsed.embed) {
+        const embed_url = resolveEmbedUrl(parsed.embed_url, env_map.get("LATICORE_EMBED_URL"));
+        const explicit_model = nonEmpty(parsed.embed_model) orelse nonEmpty(env_map.get("LATICORE_EMBED_MODEL"));
+        const resolved_model = try indexer.embeddings.resolveReadOnlyEmbeddingModelAlloc(
+            &database,
+            arena,
+            explicit_model,
+        );
+        var adapter = try indexer.embeddings.EmbeddingAdapter.init(.{
+            .endpoint_url = embed_url,
+            .model_name = resolved_model,
+            .allow_offline_fallback = true,
+            .require_loopback = true,
+        });
+        if (try adapter.embedQuery(gpa, io, parsed.query_text, &query_vec)) {
+            active_mode = .hybrid;
+            query_embedding_ptr = &query_vec;
+        }
+    }
+
     const hits = try storage.search_repo.searchHybridAlloc(&database, gpa, .{
         .query_text = parsed.query_text,
         .project_id = parsed.project_id,
         .limit = parsed.limit,
-        .mode = .lexical,
+        .mode = active_mode,
         .only_public = parsed.only_public,
+        .query_embedding = query_embedding_ptr,
     });
     defer storage.search_repo.freeSearchHits(gpa, hits);
 
+    const mode_label: []const u8 = if (active_mode == .hybrid) "hybrid" else "lexical";
     try out.print(
-        "search: query={q} mode=lexical public_only={} limit={d} hits={d}\n",
-        .{ parsed.query_text, parsed.only_public, parsed.limit, hits.len },
+        "search: query={q} mode={s} public_only={} limit={d} hits={d}\n",
+        .{ parsed.query_text, mode_label, parsed.only_public, parsed.limit, hits.len },
     );
 
     for (hits, 0..) |hit, idx| {
         const snippet = try makeCompactSnippetAlloc(arena, hit.content, 160);
         try out.print(
-            "[{d}] score={d:.6} fts_rank={?d} vis={s} node={s} path={s} section={q}\n    {s}\n",
+            "[{d}] score={d:.6} fts_rank={?d} vec_rank={?d} vis={s} node={s} path={s} section={q}\n    {s}\n",
             .{
                 idx + 1,
                 hit.rrf_score,
                 hit.fts_rank,
+                hit.vec_rank,
                 hit.visibility.asText(),
                 hit.node_id,
                 hit.rel_path,
@@ -359,9 +451,29 @@ fn parseSyncArgs(cmd_args: []const []const u8) types.LaticoreError!SyncCliArgs {
             out.dry_run = true;
         } else if (std.mem.eql(u8, arg, "--force-rehash")) {
             out.force_rehash = true;
+        } else if (std.mem.eql(u8, arg, "--embed")) {
+            out.embed = true;
+        } else if (std.mem.eql(u8, arg, "--lexical-only")) {
+            out.lexical_only = true;
+        } else if (std.mem.eql(u8, arg, "--embed-url")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.embed_url = cmd_args[i];
+        } else if (std.mem.eql(u8, arg, "--embed-model")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.embed_model = cmd_args[i];
+        } else if (std.mem.eql(u8, arg, "--reindex-vectors")) {
+            out.reindex_vectors = true;
         } else {
             return types.LaticoreError.InvalidCliUsage;
         }
+    }
+    if (out.embed and out.lexical_only) {
+        return types.LaticoreError.InvalidCliUsage;
+    }
+    if (out.reindex_vectors and !out.embed) {
+        return types.LaticoreError.InvalidCliUsage;
     }
     return out;
 }
@@ -393,11 +505,27 @@ fn parseSearchArgs(allocator: std.mem.Allocator, cmd_args: []const []const u8) !
             out.limit = std.fmt.parseInt(u32, cmd_args[i], 10) catch return types.LaticoreError.InvalidCliUsage;
         } else if (accept_flags and std.mem.eql(u8, arg, "--public-only")) {
             out.only_public = true;
+        } else if (accept_flags and std.mem.eql(u8, arg, "--embed")) {
+            out.embed = true;
+        } else if (accept_flags and std.mem.eql(u8, arg, "--lexical-only")) {
+            out.lexical_only = true;
+        } else if (accept_flags and std.mem.eql(u8, arg, "--embed-url")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.embed_url = cmd_args[i];
+        } else if (accept_flags and std.mem.eql(u8, arg, "--embed-model")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.embed_model = cmd_args[i];
         } else if (accept_flags and std.mem.startsWith(u8, arg, "-")) {
             return types.LaticoreError.InvalidCliUsage;
         } else {
             try terms.append(allocator, arg);
         }
+    }
+
+    if (out.embed and out.lexical_only) {
+        return types.LaticoreError.InvalidCliUsage;
     }
 
     if (terms.items.len == 0) {
@@ -502,7 +630,9 @@ fn writeUsage(w: *std.Io.Writer) !void {
         "LatiCore v2 — Sovereign Context Engine & Decision System of Record\n" ++
             "Usage:\n" ++
             "  laticore sync [--vault <path>] [--db <path>] [--dry-run] [--force-rehash]\n" ++
+            "                [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>] [--reindex-vectors]]\n" ++
             "  laticore search <query> [--db <path>] [--project <id>] [--limit <n>] [--public-only]\n" ++
+            "                  [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>]]\n" ++
             "  laticore status [--db <path>]    (alias: stats)\n" ++
             "  laticore version                 Print LatiCore, SQLite, and sqlite-vec versions\n" ++
             "  laticore help                    Show this command reference\n",
@@ -546,19 +676,65 @@ test "runtime DB and vault path resolution precedence" {
 test "CLI argument parsers validate flags and reject invalid usage" {
     const allocator = std.testing.allocator;
 
-    const s_ok = try parseSyncArgs(&.{ "--vault", "C:\\V", "--db", "C:\\d.db", "--dry-run", "--force-rehash" });
+    const s_ok = try parseSyncArgs(&.{
+        "--vault",
+        "C:\\V",
+        "--db",
+        "C:\\d.db",
+        "--dry-run",
+        "--force-rehash",
+        "--embed",
+        "--embed-url",
+        "http://127.0.0.1:11434/v1/embeddings",
+        "--embed-model",
+        "embeddinggemma",
+        "--reindex-vectors",
+    });
     try std.testing.expectEqualStrings("C:\\V", s_ok.vault_override.?);
     try std.testing.expectEqualStrings("C:\\d.db", s_ok.db_override.?);
     try std.testing.expect(s_ok.dry_run);
     try std.testing.expect(s_ok.force_rehash);
+    try std.testing.expect(s_ok.embed);
+    try std.testing.expect(s_ok.reindex_vectors);
+    try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1/embeddings", s_ok.embed_url.?);
+    try std.testing.expectEqualStrings("embeddinggemma", s_ok.embed_model.?);
     try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSyncArgs(&.{"--unknown"}));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSyncArgs(&.{ "--embed", "--lexical-only" }));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSyncArgs(&.{"--reindex-vectors"}));
 
-    const q_ok = try parseSearchArgs(allocator, &.{ "--db", "C:\\d.db", "--project", "lati_core", "--limit", "5", "--public-only", "sqlite-vec" });
+    const q_ok = try parseSearchArgs(allocator, &.{
+        "--db",
+        "C:\\d.db",
+        "--project",
+        "lati_core",
+        "--limit",
+        "5",
+        "--public-only",
+        "--embed",
+        "--embed-url",
+        "http://localhost:8080/v1/embeddings",
+        "--embed-model",
+        "qwen3-embedding:0.6b",
+        "sqlite-vec",
+    });
     try std.testing.expectEqualStrings("sqlite-vec", q_ok.query_text);
     try std.testing.expectEqualStrings("lati_core", q_ok.project_id.?);
     try std.testing.expectEqual(@as(u32, 5), q_ok.limit);
     try std.testing.expect(q_ok.only_public);
+    try std.testing.expect(q_ok.embed);
+    try std.testing.expectEqualStrings("http://localhost:8080/v1/embeddings", q_ok.embed_url.?);
+    try std.testing.expectEqualStrings("qwen3-embedding:0.6b", q_ok.embed_model.?);
     try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSearchArgs(allocator, &.{"--public-only"}));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSearchArgs(allocator, &.{ "--embed", "--lexical-only", "query" }));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSearchArgs(allocator, &.{ "--reindex-vectors", "query" }));
+
+    try std.testing.expectEqualStrings("http://localhost:9000/v1/embeddings", resolveEmbedUrl("http://localhost:9000/v1/embeddings", "http://127.0.0.1:11434/v1/embeddings"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/v1/embeddings", resolveEmbedUrl(null, "http://127.0.0.1:8080/v1/embeddings"));
+    try std.testing.expectEqualStrings(indexer.embeddings.DEFAULT_EMBED_URL, resolveEmbedUrl(null, "   "));
+
+    try std.testing.expectEqualStrings("model-cli", resolveEmbedModel("model-cli", "model-env"));
+    try std.testing.expectEqualStrings("model-env", resolveEmbedModel(null, "model-env"));
+    try std.testing.expectEqualStrings(indexer.embeddings.DEFAULT_EMBED_MODEL, resolveEmbedModel(null, ""));
 
     const st_ok = try parseStatusArgs(&.{ "--db", "C:\\d.db" });
     try std.testing.expectEqualStrings("C:\\d.db", st_ok.db_override.?);
