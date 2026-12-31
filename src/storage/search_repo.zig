@@ -27,6 +27,7 @@ const SQL_LEXICAL_ONLY: []const u8 =
     \\    WHERE chunks_fts MATCH ?1
     \\      AND (?2 = 0 OR (c.visibility = 'public' AND n.visibility = 'public'))
     \\      AND (?3 IS NULL OR n.project_id = ?3)
+    \\      AND (?7 = 1 OR n.para_bucket != 'archive')
     \\    ORDER BY bm25_score ASC, c.rowid ASC
     \\    LIMIT 50
     \\),
@@ -46,6 +47,7 @@ const SQL_LEXICAL_ONLY: []const u8 =
     \\      AND LOWER(c3.node_id) = LOWER(?4)
     \\      AND (?2 = 0 OR (c3.visibility = 'public' AND n3.visibility = 'public'))
     \\      AND (?3 IS NULL OR n3.project_id = ?3)
+    \\      AND (?7 = 1 OR n3.para_bucket != 'archive')
     \\)
     \\SELECT
     \\    c.rowid,
@@ -68,6 +70,7 @@ const SQL_LEXICAL_ONLY: []const u8 =
     \\JOIN lattice_nodes n  ON n.node_id = c.node_id
     \\LEFT JOIN fts_candidates f ON f.chunk_rowid = u.chunk_rowid
     \\WHERE (?2 = 0 OR (c.visibility = 'public' AND n.visibility = 'public'))
+    \\  AND (?7 = 1 OR n.para_bucket != 'archive')
     \\ORDER BY rrf_score DESC, c.rowid ASC
     \\LIMIT ?6;
 ;
@@ -83,6 +86,7 @@ const SQL_HYBRID_RRF: []const u8 =
     \\    WHERE chunks_fts MATCH ?1
     \\      AND (?2 = 0 OR (c.visibility = 'public' AND n.visibility = 'public'))
     \\      AND (?3 IS NULL OR n.project_id = ?3)
+    \\      AND (?9 = 1 OR n.para_bucket != 'archive')
     \\    ORDER BY bm25_score ASC, c.rowid ASC
     \\    LIMIT 50
     \\),
@@ -105,6 +109,7 @@ const SQL_HYBRID_RRF: []const u8 =
     \\          JOIN lattice_nodes n2 ON n2.node_id = c2.node_id
     \\          WHERE (?2 = 0 OR (c2.visibility = 'public' AND n2.visibility = 'public'))
     \\            AND (?3 IS NULL OR n2.project_id = ?3)
+    \\            AND (?9 = 1 OR n2.para_bucket != 'archive')
     \\      )
     \\),
     \\vec_candidates AS (
@@ -125,6 +130,7 @@ const SQL_HYBRID_RRF: []const u8 =
     \\      AND LOWER(c3.node_id) = LOWER(?5)
     \\      AND (?2 = 0 OR (c3.visibility = 'public' AND n3.visibility = 'public'))
     \\      AND (?3 IS NULL OR n3.project_id = ?3)
+    \\      AND (?9 = 1 OR n3.para_bucket != 'archive')
     \\)
     \\SELECT
     \\    c.rowid,
@@ -149,6 +155,7 @@ const SQL_HYBRID_RRF: []const u8 =
     \\LEFT JOIN fts_candidates f  ON f.chunk_rowid = u.chunk_rowid
     \\LEFT JOIN vec_candidates vc ON vc.chunk_rowid = u.chunk_rowid
     \\WHERE (?2 = 0 OR (c.visibility = 'public' AND n.visibility = 'public'))
+    \\  AND (?9 = 1 OR n.para_bucket != 'archive')
     \\ORDER BY rrf_score DESC, c.rowid ASC
     \\LIMIT ?8;
 ;
@@ -167,6 +174,7 @@ const SQL_VECTOR_ONLY: []const u8 =
     \\          JOIN lattice_nodes n2 ON n2.node_id = c2.node_id
     \\          WHERE (?1 = 0 OR (c2.visibility = 'public' AND n2.visibility = 'public'))
     \\            AND (?2 IS NULL OR n2.project_id = ?2)
+    \\            AND (?6 = 1 OR n2.para_bucket != 'archive')
     \\      )
     \\),
     \\vec_candidates AS (
@@ -192,6 +200,7 @@ const SQL_VECTOR_ONLY: []const u8 =
     \\JOIN lattice_chunks c ON c.rowid = vc.chunk_rowid
     \\JOIN lattice_nodes n  ON n.node_id = c.node_id
     \\WHERE (?1 = 0 OR (c.visibility = 'public' AND n.visibility = 'public'))
+    \\  AND (?6 = 1 OR n.para_bucket != 'archive')
     \\ORDER BY rrf_score DESC, c.rowid ASC
     \\LIMIT ?5;
 ;
@@ -302,7 +311,7 @@ pub fn rebuildFts(database: *db.Database) !void {
 
 /// [INTENT]: Executes parameterized Hybrid RRF (`k = 60.0`) or Lexical-Only search over `chunks_fts` and `chunks_vec`.
 /// [ASSUMES]: `database` is open with `lattice_nodes`, `lattice_chunks`, `chunks_fts`, and `chunks_vec` initialized.
-/// [ASSERTS]: Enforces weighted BM25 `(5.0, 3.0, 4.0, 1.0)`, `v.chunk_rowid IN (...)` pre-filtering for `only_public`/`project_id`, graceful FTS5-only degradation when `query_embedding == null` or `mode == .lexical`, exact `node_id` `+0.5` boost, and zero private rows when `only_public == true`.
+/// [ASSERTS]: Enforces weighted BM25 `(5.0, 3.0, 4.0, 1.0)`, `v.chunk_rowid IN (...)` pre-filtering for `only_public`/`project_id`/`include_archived`, default exclusion of `para_bucket = 'archive'` unless `include_archived == true`, graceful FTS5-only degradation when `query_embedding == null` or `mode == .lexical`, exact `node_id` `+0.5` boost, and zero private rows when `only_public == true`.
 /// [RETURNS]: Caller-owned slice of `types.SearchHit` ordered by `rrf_score DESC, chunk_rowid ASC` (release with `freeSearchHits`).
 pub fn searchHybridAlloc(
     database: *db.Database,
@@ -321,6 +330,7 @@ pub fn searchHybridAlloc(
 
     const exact_node_id = std.mem.trim(u8, query.query_text, " \t\r\n");
     const only_public_int: c_int = if (query.only_public) 1 else 0;
+    const include_archived_int: c_int = if (query.include_archived) 1 else 0;
     const limit_i64: i64 = @intCast(query.limit);
 
     const stmt: *c.sqlite3_stmt = if (use_vec and fts_query.len > 0) blk: {
@@ -339,6 +349,7 @@ pub fn searchHybridAlloc(
         try bindDouble(s, 6, query.w_fts);
         try bindDouble(s, 7, query.w_vec);
         try bindInt64(s, 8, limit_i64);
+        try bindInt(s, 9, include_archived_int);
         break :blk s;
     } else if (use_vec) blk: {
         const s = try prepareStmt(database, SQL_VECTOR_ONLY);
@@ -353,6 +364,7 @@ pub fn searchHybridAlloc(
         }
         try bindDouble(s, 4, query.w_vec);
         try bindInt64(s, 5, limit_i64);
+        try bindInt(s, 6, include_archived_int);
         break :blk s;
     } else blk: {
         const s = try prepareStmt(database, SQL_LEXICAL_ONLY);
@@ -364,6 +376,7 @@ pub fn searchHybridAlloc(
         try c.bindText(s, 4, exact_node_id);
         try bindDouble(s, 5, query.w_fts);
         try bindInt64(s, 6, limit_i64);
+        try bindInt(s, 7, include_archived_int);
         break :blk s;
     };
     defer _ = c.sqlite3_finalize(stmt);
@@ -1075,4 +1088,217 @@ test "Fail-Closed negative privacy gate (only_public = true) across lexical, hyb
     try std.testing.expectEqual(@as(usize, 1), pub_traces.len);
     try std.testing.expectEqualStrings("pub_trace_0", pub_traces[0].trace_id);
     try std.testing.expectEqual(types.Visibility.public, pub_traces[0].visibility);
+}
+
+test "archive default exclusion (include_archived = false) and Fail-Closed privacy dominance across all search paths" {
+    const allocator = std.testing.allocator;
+    var database = try db.Database.openInMemoryInitialized();
+    defer database.close();
+
+    var query_vec: [types.EMBEDDING_DIM]f32 = @splat(0.0);
+    query_vec[0] = 1.0;
+
+    var active_vec: [types.EMBEDDING_DIM]f32 = @splat(0.0);
+    active_vec[0] = 0.6;
+    active_vec[1] = 0.8;
+
+    // 1. Public archived node: strongest BM25 (title+tags match) AND exact cosine match (distance = 0.0)
+    {
+        const n = makeUnitNode("arch_pub_node", "04_Archive/2026_handshake.md", "chrono_beacon legacy", "lati_core", .public, 100);
+        const ch = [_]types.ChunkDraft{.{
+            .chunk_index = 0,
+            .title = "chrono_beacon legacy",
+            .heading_path = "Archive",
+            .tags_text = "chrono_beacon",
+            .breadcrumb = "[doc: arch_pub_node]",
+            .content = "chrono_beacon historical public archive note",
+        }};
+        const ids = try graph_repo.upsertNodeBundle(&database, allocator, n, &ch, &.{}, null);
+        defer allocator.free(ids);
+        try upsertChunkEmbedding(&database, ids[0].rowid, &query_vec);
+    }
+
+    // 2. Private archived node: strongest BM25 + exact cosine match (must NEVER leak under only_public = true)
+    {
+        const n = makeUnitNode("arch_priv_node", "04_Archive/private_handshake.md", "chrono_beacon secret_archive_canary", "lati_core", .private, 101);
+        const ch = [_]types.ChunkDraft{.{
+            .chunk_index = 0,
+            .title = "chrono_beacon secret_archive_canary",
+            .heading_path = "Private Archive",
+            .tags_text = "chrono_beacon secret_archive_canary",
+            .breadcrumb = "[doc: arch_priv_node]",
+            .content = "chrono_beacon secret_archive_canary confidential historical log",
+        }};
+        const ids = try graph_repo.upsertNodeBundle(&database, allocator, n, &ch, &.{}, null);
+        defer allocator.free(ids);
+        try upsertChunkEmbedding(&database, ids[0].rowid, &query_vec);
+    }
+
+    // 3. Active public project node: lower BM25 (content-only) and larger cosine distance
+    {
+        const n = makeUnitNode("active_pub_node", "01_Projects/lati_core/active.md", "Active Spec", "lati_core", .public, 200);
+        const ch = [_]types.ChunkDraft{.{
+            .chunk_index = 0,
+            .title = "Active Spec",
+            .heading_path = "Current",
+            .tags_text = "laticore_v2",
+            .breadcrumb = "[doc: active_pub_node]",
+            .content = "Current architecture mentioning chrono_beacon in passing.",
+        }};
+        const ids = try graph_repo.upsertNodeBundle(&database, allocator, n, &ch, &.{}, null);
+        defer allocator.free(ids);
+        try upsertChunkEmbedding(&database, ids[0].rowid, &active_vec);
+    }
+
+    // A. Default (include_archived = false) excludes archived nodes across lexical, hybrid, vector-only, and exact node_id
+    {
+        const lex_def = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "chrono_beacon",
+            .mode = .lexical,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, lex_def);
+        try std.testing.expectEqual(@as(usize, 1), lex_def.len);
+        try std.testing.expectEqualStrings("active_pub_node", lex_def[0].node_id);
+
+        const hyb_def = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "chrono_beacon",
+            .mode = .hybrid,
+            .query_embedding = &query_vec,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, hyb_def);
+        try std.testing.expectEqual(@as(usize, 1), hyb_def.len);
+        try std.testing.expectEqualStrings("active_pub_node", hyb_def[0].node_id);
+        try std.testing.expect(hyb_def[0].vec_rank != null);
+
+        const vec_def = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "",
+            .mode = .hybrid,
+            .query_embedding = &query_vec,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, vec_def);
+        try std.testing.expectEqual(@as(usize, 1), vec_def.len);
+        try std.testing.expectEqualStrings("active_pub_node", vec_def[0].node_id);
+
+        const exact_lex_def = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "arch_pub_node",
+            .mode = .lexical,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, exact_lex_def);
+        try std.testing.expectEqual(@as(usize, 0), exact_lex_def.len);
+
+        const exact_hyb_def = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "arch_pub_node",
+            .mode = .hybrid,
+            .query_embedding = &query_vec,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, exact_hyb_def);
+        for (exact_hyb_def) |hit| {
+            try std.testing.expect(!std.mem.startsWith(u8, hit.node_id, "arch_"));
+        }
+    }
+
+    // B. Explicit opt-in (include_archived = true) returns archived nodes across lexical, hybrid, vector-only, and exact node_id
+    {
+        const lex_inc = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "chrono_beacon",
+            .mode = .lexical,
+            .include_archived = true,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, lex_inc);
+        try std.testing.expectEqual(@as(usize, 3), lex_inc.len);
+
+        const hyb_inc = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "chrono_beacon",
+            .mode = .hybrid,
+            .query_embedding = &query_vec,
+            .include_archived = true,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, hyb_inc);
+        try std.testing.expectEqual(@as(usize, 3), hyb_inc.len);
+
+        const vec_inc = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "",
+            .mode = .hybrid,
+            .query_embedding = &query_vec,
+            .include_archived = true,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, vec_inc);
+        try std.testing.expectEqual(@as(usize, 3), vec_inc.len);
+
+        const exact_inc = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "arch_pub_node",
+            .mode = .lexical,
+            .include_archived = true,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, exact_inc);
+        try std.testing.expectEqual(@as(usize, 1), exact_inc.len);
+        try std.testing.expectEqualStrings("arch_pub_node", exact_inc[0].node_id);
+
+        // Direct getNodeByIdAlloc still resolves archived nodes without search opt-in
+        const direct_arch = (try graph_repo.getNodeByIdAlloc(&database, allocator, "arch_pub_node", false)).?;
+        defer graph_repo.freeNodeRecord(allocator, direct_arch);
+        try std.testing.expectEqualStrings("archive", direct_arch.para_bucket);
+    }
+
+    // C. Fail-Closed Interaction Gate: include_archived = true AND only_public = true MUST STILL block private archived nodes
+    {
+        const priv_canary_lex = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "secret_archive_canary",
+            .mode = .lexical,
+            .only_public = true,
+            .include_archived = true,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, priv_canary_lex);
+        try std.testing.expectEqual(@as(usize, 0), priv_canary_lex.len);
+
+        const priv_exact = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "arch_priv_node",
+            .mode = .lexical,
+            .only_public = true,
+            .include_archived = true,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, priv_exact);
+        try std.testing.expectEqual(@as(usize, 0), priv_exact.len);
+
+        const pub_hyb = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "chrono_beacon",
+            .mode = .hybrid,
+            .query_embedding = &query_vec,
+            .only_public = true,
+            .include_archived = true,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, pub_hyb);
+        try std.testing.expectEqual(@as(usize, 2), pub_hyb.len);
+        for (pub_hyb) |hit| {
+            try std.testing.expectEqual(types.Visibility.public, hit.visibility);
+            try std.testing.expect(!std.mem.eql(u8, hit.node_id, "arch_priv_node"));
+        }
+
+        const pub_vec = try searchHybridAlloc(&database, allocator, .{
+            .query_text = "",
+            .mode = .hybrid,
+            .query_embedding = &query_vec,
+            .only_public = true,
+            .include_archived = true,
+            .limit = 10,
+        });
+        defer freeSearchHits(allocator, pub_vec);
+        try std.testing.expectEqual(@as(usize, 2), pub_vec.len);
+        for (pub_vec) |hit| {
+            try std.testing.expectEqual(types.Visibility.public, hit.visibility);
+            try std.testing.expect(!std.mem.eql(u8, hit.node_id, "arch_priv_node"));
+        }
+    }
 }

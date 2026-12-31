@@ -36,6 +36,7 @@ const SearchCliArgs = struct {
     project_id: ?[]const u8 = null,
     limit: u32 = 10,
     only_public: bool = false,
+    include_archived: bool = false,
     embed: bool = false,
     lexical_only: bool = false,
     embed_url: ?[]const u8 = null,
@@ -356,14 +357,15 @@ fn runSearchCommand(
         .limit = parsed.limit,
         .mode = active_mode,
         .only_public = parsed.only_public,
+        .include_archived = parsed.include_archived,
         .query_embedding = query_embedding_ptr,
     });
     defer storage.search_repo.freeSearchHits(gpa, hits);
 
     const mode_label: []const u8 = if (active_mode == .hybrid) "hybrid" else "lexical";
     try out.print(
-        "search: query={q} mode={s} public_only={} limit={d} hits={d}\n",
-        .{ parsed.query_text, mode_label, parsed.only_public, parsed.limit, hits.len },
+        "search: query={q} mode={s} public_only={} include_archived={} limit={d} hits={d}\n",
+        .{ parsed.query_text, mode_label, parsed.only_public, parsed.include_archived, parsed.limit, hits.len },
     );
 
     for (hits, 0..) |hit, idx| {
@@ -590,6 +592,8 @@ fn parseSearchArgs(allocator: std.mem.Allocator, cmd_args: []const []const u8) !
             out.limit = std.fmt.parseInt(u32, cmd_args[i], 10) catch return types.LaticoreError.InvalidCliUsage;
         } else if (accept_flags and std.mem.eql(u8, arg, "--public-only")) {
             out.only_public = true;
+        } else if (accept_flags and std.mem.eql(u8, arg, "--include-archived")) {
+            out.include_archived = true;
         } else if (accept_flags and std.mem.eql(u8, arg, "--embed")) {
             out.embed = true;
         } else if (accept_flags and std.mem.eql(u8, arg, "--lexical-only")) {
@@ -744,7 +748,7 @@ fn writeUsage(w: *std.Io.Writer) !void {
             "Usage:\n" ++
             "  laticore sync [--vault <path>] [--db <path>] [--dry-run] [--force-rehash]\n" ++
             "                [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>] [--reindex-vectors]]\n" ++
-            "  laticore search <query> [--db <path>] [--project <id>] [--limit <n>] [--public-only]\n" ++
+            "  laticore search <query> [--db <path>] [--project <id>] [--limit <n>] [--public-only] [--include-archived]\n" ++
             "                  [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>]]\n" ++
             "  laticore mcp [--db <path>] [--public-only] [--embed [--embed-url <url>] [--embed-model <name>]]\n" ++
             "  laticore status [--db <path>]    (alias: stats)\n" ++
@@ -835,9 +839,15 @@ test "CLI argument parsers validate flags and reject invalid usage" {
     try std.testing.expectEqualStrings("lati_core", q_ok.project_id.?);
     try std.testing.expectEqual(@as(u32, 5), q_ok.limit);
     try std.testing.expect(q_ok.only_public);
+    try std.testing.expect(!q_ok.include_archived);
     try std.testing.expect(q_ok.embed);
     try std.testing.expectEqualStrings("http://localhost:8080/v1/embeddings", q_ok.embed_url.?);
     try std.testing.expectEqualStrings("qwen3-embedding:0.6b", q_ok.embed_model.?);
+
+    const q_arch = try parseSearchArgs(allocator, &.{ "00_HAND_SHAKE_202603", "--include-archived" });
+    try std.testing.expectEqualStrings("00_HAND_SHAKE_202603", q_arch.query_text);
+    try std.testing.expect(q_arch.include_archived);
+    try std.testing.expect(!q_arch.only_public);
     try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSearchArgs(allocator, &.{"--public-only"}));
     try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSearchArgs(allocator, &.{ "--embed", "--lexical-only", "query" }));
     try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseSearchArgs(allocator, &.{ "--reindex-vectors", "query" }));

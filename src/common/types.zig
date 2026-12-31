@@ -293,6 +293,7 @@ pub const SearchQuery = struct {
     limit: u32 = 10,
     mode: SearchMode = .hybrid,
     only_public: bool = false,
+    include_archived: bool = false,
     query_embedding: ?*const [EMBEDDING_DIM]f32 = null,
     w_fts: f64 = 1.0,
     w_vec: f64 = 1.0,

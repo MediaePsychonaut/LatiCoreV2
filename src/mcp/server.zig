@@ -27,20 +27,29 @@ pub const ServerConfig = struct {
     embedding_config: indexer.embeddings.EmbeddingConfig = .{},
 };
 
+const MCP_INITIALIZE_INSTRUCTIONS: []const u8 =
+    "laticore is a read-only sovereign knowledge graph and decision-trace index over C:\\\\LatiCore. " ++
+    "Use search_lattice for cross-project discovery (04_Archive/ is excluded by default; set include_archived: true for explicit historical lookups), " ++
+    "get_node to fetch full metadata and content, get_neighbors to inspect graph dependencies (REFERENCES, BELONGS_TO, DEPENDS_ON, SUPERSEDES), " ++
+    "and get_decision_traces to check recorded architectural verdicts before proposing design changes. " ++
+    "For files you plan to edit or files modified in the current session, read directly from disk because the index reflects the last laticore sync.";
+
 const INITIALIZE_RESULT_JSON: []const u8 =
     "{\"protocolVersion\":\"" ++ MCP_PROTOCOL_VERSION ++
     "\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"" ++ MCP_SERVER_NAME ++
-    "\",\"version\":\"" ++ MCP_SERVER_VERSION ++ "\"}}";
+    "\",\"version\":\"" ++ MCP_SERVER_VERSION ++
+    "\"},\"instructions\":\"" ++ MCP_INITIALIZE_INSTRUCTIONS ++ "\"}";
 
 const TOOLS_LIST_RESULT_JSON: []const u8 =
     "{\"tools\":[" ++
     "{\"name\":\"search_lattice\"," ++
-    "\"description\":\"Search the local LatiCore knowledge lattice using hybrid BM25 lexical + cosine vector RRF ranking (falls back gracefully to FTS5 lexical when embeddings are unavailable). Strictly read-only.\"," ++
+    "\"description\":\"Search the local LatiCore knowledge lattice using hybrid BM25 lexical + cosine vector RRF ranking (falls back gracefully to FTS5 lexical when embeddings are unavailable). Excludes 04_Archive/ by default unless include_archived is true. Strictly read-only.\"," ++
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
     "\"query\":{\"type\":\"string\",\"description\":\"Search query text or exact node_id.\"}," ++
     "\"project_id\":{\"type\":\"string\",\"description\":\"Optional canonical project_id filter.\"}," ++
     "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":10,\"description\":\"Maximum ranked chunks to return (1..50).\"}," ++
-    "\"mode\":{\"type\":\"string\",\"enum\":[\"hybrid\",\"lexical\"],\"default\":\"hybrid\",\"description\":\"Retrieval mode: hybrid or lexical.\"}" ++
+    "\"mode\":{\"type\":\"string\",\"enum\":[\"hybrid\",\"lexical\"],\"default\":\"hybrid\",\"description\":\"Retrieval mode: hybrid or lexical.\"}," ++
+    "\"include_archived\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Include archived documents from 04_Archive/ (excluded by default).\"}" ++
     "},\"required\":[\"query\"],\"additionalProperties\":false}}," ++
     "{\"name\":\"get_node\"," ++
     "\"description\":\"Fetch a complete LatiCore document node by canonical node_id, including metadata and raw Markdown content. Strictly read-only.\"," ++
@@ -294,6 +303,11 @@ pub const McpServer = struct {
             return;
         };
 
+        const include_archived = parseOptionalBool(args, "include_archived") catch {
+            try jsonrpc.writeError(writer, id, jsonrpc.ErrorCode.invalid_params, "Invalid params: 'include_archived' must be a boolean");
+            return;
+        };
+
         var query_vec: [types.EMBEDDING_DIM]f32 = undefined;
         var effective_mode: types.SearchMode = requested_mode;
         var query_embedding_ptr: ?*const [types.EMBEDDING_DIM]f32 = null;
@@ -324,6 +338,7 @@ pub const McpServer = struct {
             .limit = limit,
             .mode = effective_mode,
             .only_public = only_public,
+            .include_archived = include_archived,
             .query_embedding = query_embedding_ptr,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -352,6 +367,8 @@ pub const McpServer = struct {
         try jw.write(if (effective_mode == .hybrid) "hybrid" else "lexical");
         try jw.objectField("public_only");
         try jw.write(only_public);
+        try jw.objectField("include_archived");
+        try jw.write(include_archived);
         try jw.objectField("count");
         try jw.write(hits.len);
         try jw.objectField("hits");
@@ -671,6 +688,15 @@ fn parseOptionalString(args: std.json.ObjectMap, key: []const u8) types.Laticore
     };
 }
 
+fn parseOptionalBool(args: std.json.ObjectMap, key: []const u8) types.LaticoreError!bool {
+    const val = args.get(key) orelse return false;
+    return switch (val) {
+        .null => false,
+        .bool => |b| b,
+        else => types.LaticoreError.McpInvalidParams,
+    };
+}
+
 fn logStderr(io: std.Io, msg: []const u8) void {
     var buf: [256]u8 = undefined;
     var stderr_w: std.Io.File.Writer = .initStreaming(.stderr(), io, &buf);
@@ -923,9 +949,14 @@ test "end-to-end MCP session transcript emits exactly 6 responses for 7 frames (
         const res = p.value.object.get("result").?.object;
         try std.testing.expectEqualStrings(MCP_PROTOCOL_VERSION, res.get("protocolVersion").?.string);
         try std.testing.expectEqualStrings("laticore", res.get("serverInfo").?.object.get("name").?.string);
+        const instructions = res.get("instructions").?.string;
+        try std.testing.expect(instructions.len > 0);
+        try std.testing.expect(std.mem.find(u8, instructions, "search_lattice") != null);
+        try std.testing.expect(std.mem.find(u8, instructions, "04_Archive/") != null);
+        try std.testing.expect(std.mem.find(u8, instructions, "C:\\LatiCore") != null);
     }
 
-    // 2. tools/list -> all 4 tools
+    // 2. tools/list -> all 4 tools, including search_lattice.include_archived boolean schema
     {
         const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[1], .{});
         defer p.deinit();
@@ -933,6 +964,10 @@ test "end-to-end MCP session transcript emits exactly 6 responses for 7 frames (
         const tools = p.value.object.get("result").?.object.get("tools").?.array.items;
         try std.testing.expectEqual(@as(usize, 4), tools.len);
         try std.testing.expectEqualStrings("search_lattice", tools[0].object.get("name").?.string);
+        const search_props = tools[0].object.get("inputSchema").?.object.get("properties").?.object;
+        const inc_arch_schema = search_props.get("include_archived").?.object;
+        try std.testing.expectEqualStrings("boolean", inc_arch_schema.get("type").?.string);
+        try std.testing.expectEqual(false, inc_arch_schema.get("default").?.bool);
         try std.testing.expectEqualStrings("get_node", tools[1].object.get("name").?.string);
         try std.testing.expectEqualStrings("get_neighbors", tools[2].object.get("name").?.string);
         try std.testing.expectEqualStrings("get_decision_traces", tools[3].object.get("name").?.string);
@@ -1148,6 +1183,7 @@ test "MCP protocol error codes (ping, -32700, -32600, -32601, -32602) and relati
         "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_vault\",\"arguments\":{}}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"search_lattice\",\"arguments\":{\"query\":\"x\",\"limit\":999}}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search_lattice\",\"arguments\":{\"query\":\"x\",\"mode\":\"magic\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"search_lattice\",\"arguments\":{\"query\":\"x\",\"include_archived\":\"yes\"}}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"get_neighbors\",\"arguments\":{\"node_id\":\"pub_arch_spec\",\"relation_type\":\"INVALID\"}}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"get_decision_traces\",\"arguments\":{\"status\":\"deleted\"}}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"get_neighbors\",\"arguments\":{\"node_id\":\"pub_arch_spec\",\"relation_type\":\"DEPENDS_ON\"}}}\n";
@@ -1163,7 +1199,7 @@ test "MCP protocol error codes (ping, -32700, -32600, -32601, -32602) and relati
 
     const lines = try splitLinesAlloc(allocator, out_alloc.written());
     defer allocator.free(lines);
-    try std.testing.expectEqual(@as(usize, 10), lines.len);
+    try std.testing.expectEqual(@as(usize, 11), lines.len);
 
     // 1. ping -> {}
     {
@@ -1181,6 +1217,7 @@ test "MCP protocol error codes (ping, -32700, -32600, -32601, -32602) and relati
         jsonrpc.ErrorCode.invalid_params,
         jsonrpc.ErrorCode.invalid_params,
         jsonrpc.ErrorCode.invalid_params,
+        jsonrpc.ErrorCode.invalid_params,
     };
     for (expected_codes, 0..) |code, idx| {
         const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[idx + 1], .{});
@@ -1188,9 +1225,9 @@ test "MCP protocol error codes (ping, -32700, -32600, -32601, -32602) and relati
         try std.testing.expectEqual(code, p.value.object.get("error").?.object.get("code").?.integer);
     }
 
-    // 10. get_neighbors filtered by DEPENDS_ON -> exactly 1 edge
+    // 11. get_neighbors filtered by DEPENDS_ON -> exactly 1 edge
     {
-        const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[9], .{});
+        const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[10], .{});
         defer p.deinit();
         const text = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
         const payload = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
@@ -1268,4 +1305,171 @@ test "Smith fuzz McpServer.handleFrame with adversarial frames under force_publi
             fuzzCorpusEntry("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"get_decision_traces\",\"arguments\":{\"status\":\"active\"}}}"),
         },
     });
+}
+
+test "MCP search_lattice excludes 04_Archive by default, supports include_archived opt-in, and blocks private archives under force_public_only" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var database = try storage.db.Database.openInMemoryInitialized();
+    defer database.close();
+    try seedMcpFixtureDb(&database, allocator);
+
+    // Seed 1 public archived node and 1 private archived node sharing token "legacy_archive_token"
+    {
+        const node: types.NodeRecord = .{
+            .node_id = "arch_pub_legacy",
+            .rel_path = "04_Archive/legacy_public.md",
+            .title = "Legacy Public Handshake",
+            .doc_type = "note",
+            .project_id = "lati_core",
+            .para_bucket = "archive",
+            .visibility = .public,
+            .tags_json = "[\"legacy\"]",
+            .sha256_hash = "5555555555555555555555555555555555555555555555555555555555555555",
+            .file_size = 120,
+            .mtime_epoch = 1700000500,
+            .raw_content = "# Legacy Public\n\nlegacy_archive_token public historical record.",
+            .indexed_at = 1700000500,
+        };
+        const chunks = [_]types.ChunkDraft{.{
+            .chunk_index = 0,
+            .title = node.title,
+            .heading_path = "Archive",
+            .tags_text = "legacy",
+            .breadcrumb = "[doc: arch_pub_legacy]",
+            .content = "legacy_archive_token public historical record.",
+        }};
+        const ids = try storage.graph_repo.upsertNodeBundle(&database, allocator, node, &chunks, &.{}, null);
+        allocator.free(ids);
+    }
+    {
+        const node: types.NodeRecord = .{
+            .node_id = "arch_priv_legacy",
+            .rel_path = "04_Archive/legacy_private.md",
+            .title = "Legacy Private Handshake",
+            .doc_type = "note",
+            .project_id = "lati_core",
+            .para_bucket = "archive",
+            .visibility = .private,
+            .tags_json = "[\"legacy_private\"]",
+            .sha256_hash = "6666666666666666666666666666666666666666666666666666666666666666",
+            .file_size = 120,
+            .mtime_epoch = 1700000600,
+            .raw_content = "# Legacy Private\n\nlegacy_archive_token ARCHIVE_SECRET_CANARY confidential log.",
+            .indexed_at = 1700000600,
+        };
+        const chunks = [_]types.ChunkDraft{.{
+            .chunk_index = 0,
+            .title = node.title,
+            .heading_path = "Private Archive",
+            .tags_text = "legacy_private",
+            .breadcrumb = "[doc: arch_priv_legacy]",
+            .content = "legacy_archive_token ARCHIVE_SECRET_CANARY confidential log.",
+        }};
+        const ids = try storage.graph_repo.upsertNodeBundle(&database, allocator, node, &chunks, &.{}, null);
+        allocator.free(ids);
+    }
+
+    // 1. Standard mode (force_public_only = false): default excludes archive, include_archived=true returns both, get_node works directly
+    {
+        var server = try McpServer.init(&database, .{ .force_public_only = false });
+        const frames =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_lattice\",\"arguments\":{\"query\":\"legacy_archive_token\"}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_lattice\",\"arguments\":{\"query\":\"legacy_archive_token\",\"include_archived\":true}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_node\",\"arguments\":{\"node_id\":\"arch_pub_legacy\"}}}\n";
+
+        var read_buf: [256]u8 = undefined;
+        var calls = [_]std.testing.Reader.Call{.{ .buffer = frames }};
+        var mock_reader = std.testing.Reader.init(&read_buf, &calls);
+        var out_alloc: std.Io.Writer.Allocating = .init(allocator);
+        defer out_alloc.deinit();
+
+        try server.serveStream(allocator, io, &mock_reader.interface, &out_alloc.writer);
+        const lines = try splitLinesAlloc(allocator, out_alloc.written());
+        defer allocator.free(lines);
+        try std.testing.expectEqual(@as(usize, 3), lines.len);
+
+        // Default: 0 hits
+        {
+            const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[0], .{});
+            defer p.deinit();
+            const text = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+            const payload = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+            defer payload.deinit();
+            try std.testing.expectEqual(false, payload.value.object.get("include_archived").?.bool);
+            try std.testing.expectEqual(@as(i64, 0), payload.value.object.get("count").?.integer);
+        }
+
+        // include_archived: true -> 2 hits (public + private archived)
+        {
+            const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[1], .{});
+            defer p.deinit();
+            const text = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+            const payload = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+            defer payload.deinit();
+            try std.testing.expectEqual(true, payload.value.object.get("include_archived").?.bool);
+            try std.testing.expectEqual(@as(i64, 2), payload.value.object.get("count").?.integer);
+        }
+
+        // Direct get_node still retrieves archived node
+        {
+            const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[2], .{});
+            defer p.deinit();
+            const res = p.value.object.get("result").?.object;
+            try std.testing.expectEqual(false, res.get("isError").?.bool);
+            const text = res.get("content").?.array.items[0].object.get("text").?.string;
+            const payload = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+            defer payload.deinit();
+            try std.testing.expectEqualStrings("archive", payload.value.object.get("para_bucket").?.string);
+        }
+    }
+
+    // 2. Fail-Closed mode (force_public_only = true): include_archived=true MUST still block private archived nodes
+    {
+        var pub_server = try McpServer.init(&database, .{ .force_public_only = true });
+        const frames =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_lattice\",\"arguments\":{\"query\":\"legacy_archive_token\",\"include_archived\":true}}}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_lattice\",\"arguments\":{\"query\":\"arch_priv_legacy\",\"include_archived\":true}}}\n";
+
+        var read_buf: [256]u8 = undefined;
+        var calls = [_]std.testing.Reader.Call{.{ .buffer = frames }};
+        var mock_reader = std.testing.Reader.init(&read_buf, &calls);
+        var out_alloc: std.Io.Writer.Allocating = .init(allocator);
+        defer out_alloc.deinit();
+
+        try pub_server.serveStream(allocator, io, &mock_reader.interface, &out_alloc.writer);
+        const raw_out = out_alloc.written();
+        try std.testing.expect(std.mem.find(u8, raw_out, "ARCHIVE_SECRET_CANARY") == null);
+        try std.testing.expect(std.mem.find(u8, raw_out, "Legacy Private Handshake") == null);
+
+        const lines = try splitLinesAlloc(allocator, raw_out);
+        defer allocator.free(lines);
+        try std.testing.expectEqual(@as(usize, 2), lines.len);
+
+        // Only arch_pub_legacy returned
+        {
+            const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[0], .{});
+            defer p.deinit();
+            const text = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+            const payload = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+            defer payload.deinit();
+            try std.testing.expectEqual(true, payload.value.object.get("public_only").?.bool);
+            try std.testing.expectEqual(true, payload.value.object.get("include_archived").?.bool);
+            try std.testing.expectEqual(@as(i64, 1), payload.value.object.get("count").?.integer);
+            const hit0 = payload.value.object.get("hits").?.array.items[0].object;
+            try std.testing.expectEqualStrings("arch_pub_legacy", hit0.get("node_id").?.string);
+            try std.testing.expectEqualStrings("public", hit0.get("visibility").?.string);
+        }
+
+        // Exact private archived node_id returns 0 hits
+        {
+            const p = try std.json.parseFromSlice(std.json.Value, allocator, lines[1], .{});
+            defer p.deinit();
+            const text = p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+            const payload = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+            defer payload.deinit();
+            try std.testing.expectEqual(@as(i64, 0), payload.value.object.get("count").?.integer);
+        }
+    }
 }
