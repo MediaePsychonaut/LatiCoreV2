@@ -13,12 +13,14 @@ pub const common = @import("common");
 pub const c_bindings = @import("c_bindings");
 pub const storage = @import("storage");
 pub const parser = @import("parser");
+pub const indexer = @import("indexer");
 
 test {
     _ = common;
     _ = c_bindings;
     _ = storage;
     _ = parser;
+    _ = indexer;
 }
 
 fn indexMarkdownForTest(

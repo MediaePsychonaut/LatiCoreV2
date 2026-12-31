@@ -147,6 +147,18 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const indexer_mod = b.createModule(.{
+        .root_source_file = b.path("src/indexer/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "common", .module = common_mod },
+            .{ .name = "c_bindings", .module = c_bindings_mod },
+            .{ .name = "storage", .module = storage_mod },
+            .{ .name = "parser", .module = parser_mod },
+        },
+    });
+
     const laticore_mod = b.addModule("laticore", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -156,6 +168,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "c_bindings", .module = c_bindings_mod },
             .{ .name = "storage", .module = storage_mod },
             .{ .name = "parser", .module = parser_mod },
+            .{ .name = "indexer", .module = indexer_mod },
         },
     });
 
@@ -168,6 +181,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "c_bindings", .module = c_bindings_mod },
             .{ .name = "storage", .module = storage_mod },
             .{ .name = "parser", .module = parser_mod },
+            .{ .name = "indexer", .module = indexer_mod },
             .{ .name = "laticore", .module = laticore_mod },
         },
     });
@@ -218,9 +232,21 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(parser_tests).step);
 
+    const indexer_tests = b.addTest(.{
+        .name = "indexer_tests",
+        .root_module = indexer_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(indexer_tests).step);
+
     const laticore_tests = b.addTest(.{
         .name = "laticore_tests",
         .root_module = laticore_mod,
     });
     test_step.dependOn(&b.addRunArtifact(laticore_tests).step);
+
+    const exe_tests = b.addTest(.{
+        .name = "exe_tests",
+        .root_module = exe_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(exe_tests).step);
 }
