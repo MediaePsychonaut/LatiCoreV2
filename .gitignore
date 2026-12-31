@@ -1,0 +1,17 @@
+# Zig build cache & output artifacts
+.zig-cache/
+zig-out/
+
+# SQLite databases & WAL/SHM runtime artifacts (never stored in-tree)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Environment & secrets
+.env
+.env*
+
+# Native debug & object artifacts
+*.pdb
+*.obj
