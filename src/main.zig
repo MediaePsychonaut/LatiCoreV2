@@ -2,7 +2,7 @@
 // [MODULE_NAME]: main.zig
 // [SYSTEM]: LatiCore v2
 // [DOMAIN]: Systems / CLI Entrypoint
-// [INTENT]: Production Zig 0.17.1+ CLI router for sync, search, mcp, status/stats, version, and help with runtime path isolation.
+// [INTENT]: Production Zig 0.17.1+ CLI router for sync, search, mcp, export-public, status/stats, version, and help with runtime path isolation.
 // [ARCHITECTURE]: Zig 0.17.1+ / DOD / Explicit Allocator
 // [VISIBILITY]: private
 // =============================================================================
@@ -13,6 +13,7 @@ const c = @import("c_bindings");
 const storage = @import("storage");
 const indexer = @import("indexer");
 const mcp = @import("mcp");
+const exporter = @import("exporter");
 const types = common.types;
 
 pub const APP_VERSION: []const u8 = "2.0.0";
@@ -55,9 +56,14 @@ const McpCliArgs = struct {
     embed_model: ?[]const u8 = null,
 };
 
-/// [INTENT]: Dispatches CLI invocations for `laticore` (`sync`, `search`, `mcp`, `status`/`stats`, `version`, `help`).
+const ExportPublicCliArgs = struct {
+    db_override: ?[]const u8 = null,
+    out_override: ?[]const u8 = null,
+};
+
+/// [INTENT]: Dispatches CLI invocations for `laticore` (`sync`, `search`, `mcp`, `export-public`, `status`/`stats`, `version`, `help`).
 /// [ASSUMES]: Invoked by the Zig `0.17.1+` process entry runtime with initialized `std.process.Init`.
-/// [ASSERTS]: Enforces read-only DB handles for `search`, `mcp`, and `status`, isolates default DB under `%LOCALAPPDATA%\laticore\data\laticore.db`, preserves pure JSON-RPC `stdout` in `mcp` mode, and flushes buffered `std.Io` streams deterministically before returning.
+/// [ASSERTS]: Enforces read-only DB handles for `search`, `mcp`, `export-public`, and `status`, isolates default DB under `%LOCALAPPDATA%\laticore\data\laticore.db`, preserves pure JSON-RPC `stdout` in `mcp` mode, and flushes buffered `std.Io` streams deterministically before returning.
 /// [RETURNS]: `void` on valid execution, or `LaticoreError` / `std.Io` error on failure.
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -110,6 +116,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "export-public")) {
+        try runExportPublicCommand(gpa, arena, io, init.environ_map, args[2..], out, err_out);
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "status") or std.mem.eql(u8, cmd, "stats")) {
         try runStatusCommand(gpa, arena, init.environ_map, args[2..], out, err_out);
         return;
@@ -145,6 +156,51 @@ pub fn resolveDbPathAlloc(
         return try std.Io.Dir.path.join(allocator, &.{ home, ".local", "share", "laticore", "data", "laticore.db" });
     }
     return types.LaticoreError.InvalidCliUsage;
+}
+
+/// [INTENT]: Resolves the public export output directory following canonical precedence (`--out` > `%LOCALAPPDATA%\laticore\data` > `$HOME/.local/share/laticore/data`).
+/// [ASSUMES]: `allocator` owns the returned slice; `local_app_data` and `home_dir` come from process environment variables.
+/// [ASSERTS]: Ignores empty overrides and never defaults inside the Plane 1 vault.
+/// [RETURNS]: Caller-owned directory path slice, or `LaticoreError.InvalidCliUsage` if no runtime base directory exists.
+pub fn resolveExportOutDirAlloc(
+    allocator: std.mem.Allocator,
+    cli_override: ?[]const u8,
+    local_app_data: ?[]const u8,
+    home_dir: ?[]const u8,
+) ![]u8 {
+    if (nonEmpty(cli_override)) |dir_path| {
+        return try allocator.dupe(u8, dir_path);
+    }
+    if (nonEmpty(local_app_data)) |base| {
+        return try std.Io.Dir.path.join(allocator, &.{ base, "laticore", "data" });
+    }
+    if (nonEmpty(home_dir)) |home| {
+        return try std.Io.Dir.path.join(allocator, &.{ home, ".local", "share", "laticore", "data" });
+    }
+    return types.LaticoreError.InvalidCliUsage;
+}
+
+/// [INTENT]: Checks case-insensitively whether `candidate_path` equals or resides inside `root_path` across `/` and `\` separators.
+/// [ASSUMES]: `candidate_path` and `root_path` are UTF-8 filesystem paths.
+/// [ASSERTS]: Rejects prefix false-positives (e.g. `C:\LatiCore_Export` is NOT inside `C:\LatiCore`).
+/// [RETURNS]: `true` if `candidate_path` targets `root_path` or a descendant thereof, else `false`.
+pub fn isPathInsideRoot(candidate_path: []const u8, root_path: []const u8) bool {
+    const cand = std.mem.trimEnd(u8, std.mem.trim(u8, candidate_path, " \t\r\n"), "/\\");
+    const root = std.mem.trimEnd(u8, std.mem.trim(u8, root_path, " \t\r\n"), "/\\");
+    if (cand.len == 0 or root.len == 0) return false;
+    if (cand.len < root.len) return false;
+
+    for (root, 0..) |rb, idx| {
+        const cb = cand[idx];
+        const r_sep = (rb == '/' or rb == '\\');
+        const c_sep = (cb == '/' or cb == '\\');
+        if (r_sep and c_sep) continue;
+        if (std.ascii.toLower(rb) != std.ascii.toLower(cb)) return false;
+    }
+
+    if (cand.len == root.len) return true;
+    const next = cand[root.len];
+    return next == '/' or next == '\\';
 }
 
 /// [INTENT]: Resolves the read-only vault path following canonical precedence (`--vault` > `LATICORE_VAULT_PATH` > `C:\LatiCore`).
@@ -459,6 +515,94 @@ fn runMcpCommand(
     try server.serveStream(gpa, io, &stdin_reader.interface, out);
 }
 
+fn runExportPublicCommand(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    cmd_args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !void {
+    const parsed = parseExportPublicArgs(cmd_args) catch |err| {
+        try err_out.print("error: invalid `export-public` arguments ({t})\n\n", .{err});
+        try writeUsage(err_out);
+        try err_out.flush();
+        return err;
+    };
+
+    const db_path = resolveDbPathAlloc(
+        arena,
+        parsed.db_override,
+        env_map.get("LATICORE_DB_PATH"),
+        env_map.get("LOCALAPPDATA"),
+        env_map.get("HOME"),
+    ) catch |err| {
+        try err_out.writeAll("error: unable to resolve database path; specify --db <path> or LATICORE_DB_PATH\n");
+        try err_out.flush();
+        return err;
+    };
+
+    const out_dir = resolveExportOutDirAlloc(
+        arena,
+        parsed.out_override,
+        env_map.get("LOCALAPPDATA"),
+        env_map.get("HOME"),
+    ) catch |err| {
+        try err_out.writeAll("error: unable to resolve export output directory; specify --out <dir>\n");
+        try err_out.flush();
+        return err;
+    };
+
+    const vault_path = try resolveVaultPathAlloc(arena, null, env_map.get("LATICORE_VAULT_PATH"));
+    if (isPathInsideRoot(out_dir, vault_path) or isPathInsideRoot(out_dir, DEFAULT_VAULT_PATH)) {
+        try err_out.print("error: export output directory '{s}' cannot target read-only Plane 1 vault\n", .{out_dir});
+        try err_out.flush();
+        return types.LaticoreError.VaultMutationForbidden;
+    }
+
+    const out_db_path = try std.Io.Dir.path.join(arena, &.{ out_dir, "public_lattice.db" });
+    const out_json_path = try std.Io.Dir.path.join(arena, &.{ out_dir, "public_graph.json" });
+    if (std.ascii.eqlIgnoreCase(db_path, out_db_path)) {
+        try err_out.writeAll("error: target public_lattice.db path must not collide with source --db path\n");
+        try err_out.flush();
+        return types.LaticoreError.InvalidCliUsage;
+    }
+
+    var database = storage.db.Database.open(gpa, db_path, .read_only) catch |err| {
+        try err_out.print("error: failed to open read-only database '{s}' ({t})\n", .{ db_path, err });
+        try err_out.flush();
+        return err;
+    };
+    defer database.close();
+
+    const report = exporter.exportPublicArtifacts(&database, gpa, io, .{
+        .out_dir = out_dir,
+    }) catch |err| {
+        try err_out.print("error: public export failed closed ({t})\n", .{err});
+        try err_out.flush();
+        return err;
+    };
+
+    try out.print(
+        "export-public: ok (db={s}, out={s})\n" ++
+            "exported: nodes={d}, chunks={d}, vectors={d}, edges={d}, traces={d}\n" ++
+            "artifacts: db={s}, json={s}\n",
+        .{
+            db_path,
+            out_dir,
+            report.public_nodes,
+            report.public_chunks,
+            report.public_vectors,
+            report.public_edges,
+            report.public_traces,
+            out_db_path,
+            out_json_path,
+        },
+    );
+    try out.flush();
+}
+
 fn runStatusCommand(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -677,6 +821,26 @@ fn parseMcpArgs(cmd_args: []const []const u8) types.LaticoreError!McpCliArgs {
     return out;
 }
 
+fn parseExportPublicArgs(cmd_args: []const []const u8) types.LaticoreError!ExportPublicCliArgs {
+    var out: ExportPublicCliArgs = .{};
+    var i: usize = 0;
+    while (i < cmd_args.len) : (i += 1) {
+        const arg = cmd_args[i];
+        if (std.mem.eql(u8, arg, "--db")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.db_override = cmd_args[i];
+        } else if (std.mem.eql(u8, arg, "--out")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.out_override = cmd_args[i];
+        } else {
+            return types.LaticoreError.InvalidCliUsage;
+        }
+    }
+    return out;
+}
+
 fn ensureParentDirExists(io: std.Io, db_path: []const u8) !void {
     if (std.mem.eql(u8, db_path, ":memory:")) return;
     const parent = std.Io.Dir.path.dirname(db_path) orelse return;
@@ -751,6 +915,7 @@ fn writeUsage(w: *std.Io.Writer) !void {
             "  laticore search <query> [--db <path>] [--project <id>] [--limit <n>] [--public-only] [--include-archived]\n" ++
             "                  [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>]]\n" ++
             "  laticore mcp [--db <path>] [--public-only] [--embed [--embed-url <url>] [--embed-model <name>]]\n" ++
+            "  laticore export-public [--db <path>] [--out <dir>]\n" ++
             "  laticore status [--db <path>]    (alias: stats)\n" ++
             "  laticore version                 Print LatiCore, SQLite, and sqlite-vec versions\n" ++
             "  laticore help                    Show this command reference\n",
@@ -881,4 +1046,32 @@ test "CLI argument parsers validate flags and reject invalid usage" {
     try std.testing.expectEqualStrings("qwen3-embedding:0.6b", mcp_ok.embed_model.?);
     try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseMcpArgs(&.{"--bad"}));
     try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseMcpArgs(&.{"--db"}));
+
+    const exp_ok = try parseExportPublicArgs(&.{ "--db", "C:\\d.db", "--out", "C:\\out" });
+    try std.testing.expectEqualStrings("C:\\d.db", exp_ok.db_override.?);
+    try std.testing.expectEqualStrings("C:\\out", exp_ok.out_override.?);
+    const exp_empty = try parseExportPublicArgs(&.{});
+    try std.testing.expectEqual(@as(?[]const u8, null), exp_empty.db_override);
+    try std.testing.expectEqual(@as(?[]const u8, null), exp_empty.out_override);
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseExportPublicArgs(&.{"--out"}));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseExportPublicArgs(&.{"--db"}));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseExportPublicArgs(&.{"--unknown"}));
+
+    const out_cli = try resolveExportOutDirAlloc(allocator, "D:\\pub_out", "C:\\Local", null);
+    defer allocator.free(out_cli);
+    try std.testing.expectEqualStrings("D:\\pub_out", out_cli);
+
+    const out_local = try resolveExportOutDirAlloc(allocator, "  ", "C:\\Users\\test\\AppData\\Local", null);
+    defer allocator.free(out_local);
+    try std.testing.expect(std.mem.endsWith(u8, out_local, "data"));
+
+    try std.testing.expectError(
+        types.LaticoreError.InvalidCliUsage,
+        resolveExportOutDirAlloc(allocator, null, null, null),
+    );
+
+    try std.testing.expect(isPathInsideRoot("C:\\LatiCore", "C:\\LatiCore"));
+    try std.testing.expect(isPathInsideRoot("c:/laticore/01_Projects", "C:\\LatiCore\\"));
+    try std.testing.expect(!isPathInsideRoot("C:\\LatiCore_Public", "C:\\LatiCore"));
+    try std.testing.expect(!isPathInsideRoot("C:\\Temp\\export", "C:\\LatiCore"));
 }

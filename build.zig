@@ -170,6 +170,17 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const exporter_mod = b.createModule(.{
+        .root_source_file = b.path("src/exporter/public_export.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "common", .module = common_mod },
+            .{ .name = "c_bindings", .module = c_bindings_mod },
+            .{ .name = "storage", .module = storage_mod },
+        },
+    });
+
     const laticore_mod = b.addModule("laticore", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -181,6 +192,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "parser", .module = parser_mod },
             .{ .name = "indexer", .module = indexer_mod },
             .{ .name = "mcp", .module = mcp_mod },
+            .{ .name = "exporter", .module = exporter_mod },
         },
     });
 
@@ -195,6 +207,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "parser", .module = parser_mod },
             .{ .name = "indexer", .module = indexer_mod },
             .{ .name = "mcp", .module = mcp_mod },
+            .{ .name = "exporter", .module = exporter_mod },
             .{ .name = "laticore", .module = laticore_mod },
         },
     });
@@ -257,6 +270,12 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(mcp_tests).step);
 
+    const exporter_tests = b.addTest(.{
+        .name = "exporter_tests",
+        .root_module = exporter_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(exporter_tests).step);
+
     const laticore_tests = b.addTest(.{
         .name = "laticore_tests",
         .root_module = laticore_mod,
@@ -268,4 +287,18 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
     });
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+
+    const eval_harness_mod = b.createModule(.{
+        .root_source_file = b.path("tests/eval_harness.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "laticore", .module = laticore_mod },
+        },
+    });
+    const eval_harness_tests = b.addTest(.{
+        .name = "eval_harness",
+        .root_module = eval_harness_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(eval_harness_tests).step);
 }

@@ -15,6 +15,7 @@ pub const storage = @import("storage");
 pub const parser = @import("parser");
 pub const indexer = @import("indexer");
 pub const mcp = @import("mcp");
+pub const exporter = @import("exporter");
 
 test {
     _ = common;
@@ -23,6 +24,7 @@ test {
     _ = parser;
     _ = indexer;
     _ = mcp;
+    _ = exporter;
 }
 
 fn indexMarkdownForTest(
