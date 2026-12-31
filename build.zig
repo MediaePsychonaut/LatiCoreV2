@@ -159,6 +159,17 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const mcp_mod = b.createModule(.{
+        .root_source_file = b.path("src/mcp/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "common", .module = common_mod },
+            .{ .name = "storage", .module = storage_mod },
+            .{ .name = "indexer", .module = indexer_mod },
+        },
+    });
+
     const laticore_mod = b.addModule("laticore", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -169,6 +180,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "storage", .module = storage_mod },
             .{ .name = "parser", .module = parser_mod },
             .{ .name = "indexer", .module = indexer_mod },
+            .{ .name = "mcp", .module = mcp_mod },
         },
     });
 
@@ -182,6 +194,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "storage", .module = storage_mod },
             .{ .name = "parser", .module = parser_mod },
             .{ .name = "indexer", .module = indexer_mod },
+            .{ .name = "mcp", .module = mcp_mod },
             .{ .name = "laticore", .module = laticore_mod },
         },
     });
@@ -237,6 +250,12 @@ pub fn build(b: *std.Build) void {
         .root_module = indexer_mod,
     });
     test_step.dependOn(&b.addRunArtifact(indexer_tests).step);
+
+    const mcp_tests = b.addTest(.{
+        .name = "mcp_tests",
+        .root_module = mcp_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(mcp_tests).step);
 
     const laticore_tests = b.addTest(.{
         .name = "laticore_tests",

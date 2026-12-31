@@ -2,7 +2,7 @@
 // [MODULE_NAME]: main.zig
 // [SYSTEM]: LatiCore v2
 // [DOMAIN]: Systems / CLI Entrypoint
-// [INTENT]: Production Zig 0.17.1+ CLI router for sync, search, status/stats, version, and help with runtime path isolation.
+// [INTENT]: Production Zig 0.17.1+ CLI router for sync, search, mcp, status/stats, version, and help with runtime path isolation.
 // [ARCHITECTURE]: Zig 0.17.1+ / DOD / Explicit Allocator
 // [VISIBILITY]: private
 // =============================================================================
@@ -12,6 +12,7 @@ const common = @import("common");
 const c = @import("c_bindings");
 const storage = @import("storage");
 const indexer = @import("indexer");
+const mcp = @import("mcp");
 const types = common.types;
 
 pub const APP_VERSION: []const u8 = "2.0.0";
@@ -45,9 +46,17 @@ const StatusCliArgs = struct {
     db_override: ?[]const u8 = null,
 };
 
-/// [INTENT]: Dispatches CLI invocations for `laticore` (`sync`, `search`, `status`/`stats`, `version`, `help`).
+const McpCliArgs = struct {
+    db_override: ?[]const u8 = null,
+    only_public: bool = false,
+    embed: bool = false,
+    embed_url: ?[]const u8 = null,
+    embed_model: ?[]const u8 = null,
+};
+
+/// [INTENT]: Dispatches CLI invocations for `laticore` (`sync`, `search`, `mcp`, `status`/`stats`, `version`, `help`).
 /// [ASSUMES]: Invoked by the Zig `0.17.1+` process entry runtime with initialized `std.process.Init`.
-/// [ASSERTS]: Enforces read-only DB handles for `search` and `status`, isolates default DB under `%LOCALAPPDATA%\laticore\data\laticore.db`, and flushes buffered `std.Io` streams deterministically before returning.
+/// [ASSERTS]: Enforces read-only DB handles for `search`, `mcp`, and `status`, isolates default DB under `%LOCALAPPDATA%\laticore\data\laticore.db`, preserves pure JSON-RPC `stdout` in `mcp` mode, and flushes buffered `std.Io` streams deterministically before returning.
 /// [RETURNS]: `void` on valid execution, or `LaticoreError` / `std.Io` error on failure.
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -92,6 +101,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "search")) {
         try runSearchCommand(gpa, arena, io, init.environ_map, args[2..], out, err_out);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "mcp")) {
+        try runMcpCommand(gpa, arena, io, init.environ_map, args[2..], out, err_out);
         return;
     }
 
@@ -372,6 +386,77 @@ fn runSearchCommand(
     try out.flush();
 }
 
+fn runMcpCommand(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    cmd_args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !void {
+    const parsed = parseMcpArgs(cmd_args) catch |err| {
+        try err_out.print("error: invalid `mcp` arguments ({t})\n\n", .{err});
+        try writeUsage(err_out);
+        try err_out.flush();
+        return err;
+    };
+
+    const db_path = resolveDbPathAlloc(
+        arena,
+        parsed.db_override,
+        env_map.get("LATICORE_DB_PATH"),
+        env_map.get("LOCALAPPDATA"),
+        env_map.get("HOME"),
+    ) catch |err| {
+        try err_out.writeAll("error: unable to resolve database path; specify --db <path> or LATICORE_DB_PATH\n");
+        try err_out.flush();
+        return err;
+    };
+
+    var database = storage.db.Database.open(gpa, db_path, .read_only) catch |err| {
+        try err_out.print("error: failed to open read-only database '{s}' ({t})\n", .{ db_path, err });
+        try err_out.flush();
+        return err;
+    };
+    defer database.close();
+
+    var server_cfg: mcp.server.ServerConfig = .{
+        .force_public_only = parsed.only_public,
+        .enable_query_embeddings = parsed.embed,
+    };
+
+    if (parsed.embed) {
+        const embed_url = resolveEmbedUrl(parsed.embed_url, env_map.get("LATICORE_EMBED_URL"));
+        const explicit_model = nonEmpty(parsed.embed_model) orelse nonEmpty(env_map.get("LATICORE_EMBED_MODEL"));
+        const resolved_model = indexer.embeddings.resolveReadOnlyEmbeddingModelAlloc(
+            &database,
+            arena,
+            explicit_model,
+        ) catch |err| {
+            try err_out.print("error: invalid embeddings metadata/model configuration ({t})\n", .{err});
+            try err_out.flush();
+            return err;
+        };
+        server_cfg.embedding_config = .{
+            .endpoint_url = embed_url,
+            .model_name = resolved_model,
+            .allow_offline_fallback = true,
+            .require_loopback = true,
+        };
+    }
+
+    var server = mcp.server.McpServer.init(&database, server_cfg) catch |err| {
+        try err_out.print("error: failed to initialize MCP server ({t})\n", .{err});
+        try err_out.flush();
+        return err;
+    };
+
+    var in_buf: [4096]u8 = undefined;
+    var stdin_reader: std.Io.File.Reader = .initStreaming(.stdin(), io, &in_buf);
+    try server.serveStream(gpa, io, &stdin_reader.interface, out);
+}
+
 fn runStatusCommand(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -560,6 +645,34 @@ fn parseStatusArgs(cmd_args: []const []const u8) types.LaticoreError!StatusCliAr
     return out;
 }
 
+fn parseMcpArgs(cmd_args: []const []const u8) types.LaticoreError!McpCliArgs {
+    var out: McpCliArgs = .{};
+    var i: usize = 0;
+    while (i < cmd_args.len) : (i += 1) {
+        const arg = cmd_args[i];
+        if (std.mem.eql(u8, arg, "--db")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.db_override = cmd_args[i];
+        } else if (std.mem.eql(u8, arg, "--public-only")) {
+            out.only_public = true;
+        } else if (std.mem.eql(u8, arg, "--embed")) {
+            out.embed = true;
+        } else if (std.mem.eql(u8, arg, "--embed-url")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.embed_url = cmd_args[i];
+        } else if (std.mem.eql(u8, arg, "--embed-model")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.embed_model = cmd_args[i];
+        } else {
+            return types.LaticoreError.InvalidCliUsage;
+        }
+    }
+    return out;
+}
+
 fn ensureParentDirExists(io: std.Io, db_path: []const u8) !void {
     if (std.mem.eql(u8, db_path, ":memory:")) return;
     const parent = std.Io.Dir.path.dirname(db_path) orelse return;
@@ -633,6 +746,7 @@ fn writeUsage(w: *std.Io.Writer) !void {
             "                [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>] [--reindex-vectors]]\n" ++
             "  laticore search <query> [--db <path>] [--project <id>] [--limit <n>] [--public-only]\n" ++
             "                  [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>]]\n" ++
+            "  laticore mcp [--db <path>] [--public-only] [--embed [--embed-url <url>] [--embed-model <name>]]\n" ++
             "  laticore status [--db <path>]    (alias: stats)\n" ++
             "  laticore version                 Print LatiCore, SQLite, and sqlite-vec versions\n" ++
             "  laticore help                    Show this command reference\n",
@@ -739,4 +853,22 @@ test "CLI argument parsers validate flags and reject invalid usage" {
     const st_ok = try parseStatusArgs(&.{ "--db", "C:\\d.db" });
     try std.testing.expectEqualStrings("C:\\d.db", st_ok.db_override.?);
     try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseStatusArgs(&.{"--bad"}));
+
+    const mcp_ok = try parseMcpArgs(&.{
+        "--db",
+        "C:\\d.db",
+        "--public-only",
+        "--embed",
+        "--embed-url",
+        "http://127.0.0.1:11434/v1/embeddings",
+        "--embed-model",
+        "qwen3-embedding:0.6b",
+    });
+    try std.testing.expectEqualStrings("C:\\d.db", mcp_ok.db_override.?);
+    try std.testing.expect(mcp_ok.only_public);
+    try std.testing.expect(mcp_ok.embed);
+    try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1/embeddings", mcp_ok.embed_url.?);
+    try std.testing.expectEqualStrings("qwen3-embedding:0.6b", mcp_ok.embed_model.?);
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseMcpArgs(&.{"--bad"}));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseMcpArgs(&.{"--db"}));
 }
