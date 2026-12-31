@@ -2,7 +2,7 @@
 // [MODULE_NAME]: main.zig
 // [SYSTEM]: LatiCore v2
 // [DOMAIN]: Systems / CLI Entrypoint
-// [INTENT]: Production Zig 0.17.1+ CLI router for sync, search, mcp, export-public, status/stats, version, and help with runtime path isolation.
+// [INTENT]: Production Zig 0.17.1+ CLI router for sync, search, mcp, export-public, watch, status/stats, version, and help with runtime path isolation.
 // [ARCHITECTURE]: Zig 0.17.1+ / DOD / Explicit Allocator
 // [VISIBILITY]: private
 // =============================================================================
@@ -61,7 +61,17 @@ const ExportPublicCliArgs = struct {
     out_override: ?[]const u8 = null,
 };
 
-/// [INTENT]: Dispatches CLI invocations for `laticore` (`sync`, `search`, `mcp`, `export-public`, `status`/`stats`, `version`, `help`).
+const WatchCliArgs = struct {
+    vault_override: ?[]const u8 = null,
+    db_override: ?[]const u8 = null,
+    debounce_ms: u32 = indexer.watch_win.DEFAULT_DEBOUNCE_MS,
+    embed: bool = false,
+    lexical_only: bool = false,
+    embed_url: ?[]const u8 = null,
+    embed_model: ?[]const u8 = null,
+};
+
+/// [INTENT]: Dispatches CLI invocations for `laticore` (`sync`, `search`, `mcp`, `export-public`, `watch`, `status`/`stats`, `version`, `help`).
 /// [ASSUMES]: Invoked by the Zig `0.17.1+` process entry runtime with initialized `std.process.Init`.
 /// [ASSERTS]: Enforces read-only DB handles for `search`, `mcp`, `export-public`, and `status`, isolates default DB under `%LOCALAPPDATA%\laticore\data\laticore.db`, preserves pure JSON-RPC `stdout` in `mcp` mode, and flushes buffered `std.Io` streams deterministically before returning.
 /// [RETURNS]: `void` on valid execution, or `LaticoreError` / `std.Io` error on failure.
@@ -118,6 +128,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "export-public")) {
         try runExportPublicCommand(gpa, arena, io, init.environ_map, args[2..], out, err_out);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "watch")) {
+        try runWatchCommand(gpa, arena, io, init.environ_map, args[2..], out, err_out);
         return;
     }
 
@@ -603,6 +618,129 @@ fn runExportPublicCommand(
     try out.flush();
 }
 
+fn runWatchCommand(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    cmd_args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !void {
+    const parsed = parseWatchArgs(cmd_args) catch |err| {
+        try err_out.print("error: invalid `watch` arguments ({t})\n\n", .{err});
+        try writeUsage(err_out);
+        try err_out.flush();
+        return err;
+    };
+
+    const vault_path = try resolveVaultPathAlloc(
+        arena,
+        parsed.vault_override,
+        env_map.get("LATICORE_VAULT_PATH"),
+    );
+    const db_path = resolveDbPathAlloc(
+        arena,
+        parsed.db_override,
+        env_map.get("LATICORE_DB_PATH"),
+        env_map.get("LOCALAPPDATA"),
+        env_map.get("HOME"),
+    ) catch |err| {
+        try err_out.writeAll("error: unable to resolve database path; specify --db <path> or LATICORE_DB_PATH\n");
+        try err_out.flush();
+        return err;
+    };
+
+    if (isPathInsideRoot(db_path, vault_path) or isPathInsideRoot(db_path, DEFAULT_VAULT_PATH)) {
+        try err_out.print("error: database path '{s}' cannot target read-only Plane 1 vault\n", .{db_path});
+        try err_out.flush();
+        return types.LaticoreError.VaultMutationForbidden;
+    }
+
+    var embed_adapter: ?indexer.embeddings.EmbeddingAdapter = null;
+    if (parsed.embed) {
+        const embed_url = resolveEmbedUrl(parsed.embed_url, env_map.get("LATICORE_EMBED_URL"));
+        const embed_model = resolveEmbedModel(parsed.embed_model, env_map.get("LATICORE_EMBED_MODEL"));
+        embed_adapter = indexer.embeddings.EmbeddingAdapter.init(.{
+            .endpoint_url = embed_url,
+            .model_name = embed_model,
+            .allow_offline_fallback = true,
+            .require_loopback = true,
+        }) catch |err| {
+            try err_out.print("error: invalid embeddings configuration ({t})\n", .{err});
+            try err_out.flush();
+            return err;
+        };
+    }
+
+    try ensureParentDirExists(io, db_path);
+    var database = try storage.db.Database.open(gpa, db_path, .read_write_create);
+    defer database.close();
+    try database.initSchema();
+
+    var sync_opts: indexer.sync.SyncOptions = .{
+        .vault_path = vault_path,
+    };
+    if (embed_adapter != null) {
+        sync_opts.embed_ctx = &embed_adapter.?;
+        sync_opts.embed_hook = indexer.embeddings.EmbeddingAdapter.syncHook;
+    }
+
+    const WatchCallbackCtx = struct {
+        database: *storage.db.Database,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        out: *std.Io.Writer,
+        embed_adapter: ?*indexer.embeddings.EmbeddingAdapter,
+
+        fn onSync(raw_ctx: *anyopaque, report: indexer.sync.SyncReport, is_initial: bool) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            var vectors_written = report.vectors_written;
+            if (self.embed_adapter) |adapter| {
+                if (!adapter.offline_tripped) {
+                    vectors_written += try adapter.embedMissingChunks(self.database, self.gpa, self.io);
+                }
+            }
+            const phase: []const u8 = if (is_initial) "initial" else "incremental";
+            try self.out.print(
+                "watch: sync (phase={s}, scanned={d}, upserted={d}, deleted={d}, chunks={d}, vectors={d}, elapsed_ms={d})\n",
+                .{
+                    phase,
+                    report.files_scanned,
+                    report.files_upserted,
+                    report.files_deleted,
+                    report.chunks_written,
+                    vectors_written,
+                    report.elapsed_ms,
+                },
+            );
+            try self.out.flush();
+        }
+    };
+
+    var cb_ctx: WatchCallbackCtx = .{
+        .database = &database,
+        .gpa = gpa,
+        .io = io,
+        .out = out,
+        .embed_adapter = if (embed_adapter != null) &embed_adapter.? else null,
+    };
+
+    try out.print(
+        "watch: active (vault={s}, db={s}, debounce_ms={d}, embed={})\n",
+        .{ vault_path, db_path, parsed.debounce_ms, parsed.embed },
+    );
+    try out.flush();
+
+    _ = try indexer.watch_win.watchVault(&database, gpa, io, .{
+        .sync_options = sync_opts,
+        .debounce_ms = parsed.debounce_ms,
+        .run_initial_sync = true,
+        .on_sync_ctx = &cb_ctx,
+        .on_sync_callback = WatchCallbackCtx.onSync,
+    });
+}
+
 fn runStatusCommand(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -841,6 +979,49 @@ fn parseExportPublicArgs(cmd_args: []const []const u8) types.LaticoreError!Expor
     return out;
 }
 
+fn parseWatchArgs(cmd_args: []const []const u8) types.LaticoreError!WatchCliArgs {
+    var out: WatchCliArgs = .{};
+    var i: usize = 0;
+    while (i < cmd_args.len) : (i += 1) {
+        const arg = cmd_args[i];
+        if (std.mem.eql(u8, arg, "--vault")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.vault_override = cmd_args[i];
+        } else if (std.mem.eql(u8, arg, "--db")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.db_override = cmd_args[i];
+        } else if (std.mem.eql(u8, arg, "--debounce-ms")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            const ms = std.fmt.parseInt(u32, cmd_args[i], 10) catch return types.LaticoreError.InvalidCliUsage;
+            if (ms < indexer.watch_win.MIN_CLI_DEBOUNCE_MS or ms > indexer.watch_win.MAX_CLI_DEBOUNCE_MS) {
+                return types.LaticoreError.InvalidCliUsage;
+            }
+            out.debounce_ms = ms;
+        } else if (std.mem.eql(u8, arg, "--embed")) {
+            out.embed = true;
+        } else if (std.mem.eql(u8, arg, "--lexical-only")) {
+            out.lexical_only = true;
+        } else if (std.mem.eql(u8, arg, "--embed-url")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.embed_url = cmd_args[i];
+        } else if (std.mem.eql(u8, arg, "--embed-model")) {
+            i += 1;
+            if (i >= cmd_args.len or cmd_args[i].len == 0) return types.LaticoreError.InvalidCliUsage;
+            out.embed_model = cmd_args[i];
+        } else {
+            return types.LaticoreError.InvalidCliUsage;
+        }
+    }
+    if (out.embed and out.lexical_only) {
+        return types.LaticoreError.InvalidCliUsage;
+    }
+    return out;
+}
+
 fn ensureParentDirExists(io: std.Io, db_path: []const u8) !void {
     if (std.mem.eql(u8, db_path, ":memory:")) return;
     const parent = std.Io.Dir.path.dirname(db_path) orelse return;
@@ -916,6 +1097,8 @@ fn writeUsage(w: *std.Io.Writer) !void {
             "                  [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>]]\n" ++
             "  laticore mcp [--db <path>] [--public-only] [--embed [--embed-url <url>] [--embed-model <name>]]\n" ++
             "  laticore export-public [--db <path>] [--out <dir>]\n" ++
+            "  laticore watch [--vault <path>] [--db <path>] [--debounce-ms <2000..5000>]\n" ++
+            "                 [--lexical-only | --embed [--embed-url <url>] [--embed-model <name>]]\n" ++
             "  laticore status [--db <path>]    (alias: stats)\n" ++
             "  laticore version                 Print LatiCore, SQLite, and sqlite-vec versions\n" ++
             "  laticore help                    Show this command reference\n",
@@ -1074,4 +1257,36 @@ test "CLI argument parsers validate flags and reject invalid usage" {
     try std.testing.expect(isPathInsideRoot("c:/laticore/01_Projects", "C:\\LatiCore\\"));
     try std.testing.expect(!isPathInsideRoot("C:\\LatiCore_Public", "C:\\LatiCore"));
     try std.testing.expect(!isPathInsideRoot("C:\\Temp\\export", "C:\\LatiCore"));
+
+    const w_def = try parseWatchArgs(&.{});
+    try std.testing.expectEqual(@as(?[]const u8, null), w_def.vault_override);
+    try std.testing.expectEqual(@as(?[]const u8, null), w_def.db_override);
+    try std.testing.expectEqual(indexer.watch_win.DEFAULT_DEBOUNCE_MS, w_def.debounce_ms);
+    try std.testing.expect(!w_def.embed);
+
+    const w_ok = try parseWatchArgs(&.{
+        "--vault",
+        "C:\\Vault",
+        "--db",
+        "C:\\Runtime\\laticore.db",
+        "--debounce-ms",
+        "3500",
+        "--embed",
+        "--embed-url",
+        "http://127.0.0.1:11434/v1/embeddings",
+        "--embed-model",
+        "qwen3-embedding:0.6b",
+    });
+    try std.testing.expectEqualStrings("C:\\Vault", w_ok.vault_override.?);
+    try std.testing.expectEqualStrings("C:\\Runtime\\laticore.db", w_ok.db_override.?);
+    try std.testing.expectEqual(@as(u32, 3500), w_ok.debounce_ms);
+    try std.testing.expect(w_ok.embed);
+    try std.testing.expectEqualStrings("http://127.0.0.1:11434/v1/embeddings", w_ok.embed_url.?);
+    try std.testing.expectEqualStrings("qwen3-embedding:0.6b", w_ok.embed_model.?);
+
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseWatchArgs(&.{ "--debounce-ms", "500" }));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseWatchArgs(&.{ "--debounce-ms", "6000" }));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseWatchArgs(&.{ "--debounce-ms", "abc" }));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseWatchArgs(&.{ "--embed", "--lexical-only" }));
+    try std.testing.expectError(types.LaticoreError.InvalidCliUsage, parseWatchArgs(&.{"--unknown"}));
 }

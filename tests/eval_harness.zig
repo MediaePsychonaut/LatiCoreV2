@@ -8,6 +8,7 @@
 // =============================================================================
 
 const std = @import("std");
+const builtin = @import("builtin");
 const laticore = @import("laticore");
 
 const common = laticore.common;
@@ -710,4 +711,165 @@ test "Zero-Public-Node Vault End-to-End Sync & Export produces valid empty DB an
     try std.testing.expect(std.mem.find(u8, raw_json, "\"nodes\": []") != null);
     try std.testing.expect(std.mem.find(u8, raw_json, "\"edges\": []") != null);
     try std.testing.expect(std.mem.find(u8, raw_json, "\"clusters\": []") != null);
+}
+
+test "Live Windows NT Watchdog Burst Coalescing & Excluded Noise Immunity" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const root_path = dir_buf[0..dir_len];
+
+    try tmp.dir.createDirPath(io, "watch_vault");
+    var vault_dir = try tmp.dir.openDir(io, "watch_vault", .{ .iterate = true });
+    defer vault_dir.close(io);
+
+    try writeVaultFixtureFile(
+        vault_dir,
+        io,
+        "01_Projects/p1/doc1.md",
+        \\---
+        \\id: doc1
+        \\title: Doc 1 Baseline
+        \\visibility: private
+        \\---
+        \\# Doc 1 Baseline
+        \\
+        \\Initial state token_watch_baseline_001.
+        ,
+    );
+    try writeVaultFixtureFile(
+        vault_dir,
+        io,
+        "00_Inbox/ignored.md",
+        \\---
+        \\id: ignored_inbox
+        \\title: Ignored Inbox
+        \\visibility: public
+        \\---
+        \\# Ignored Inbox
+        \\
+        \\token_watch_ignored_inbox_001
+        ,
+    );
+
+    const vault_abs = try std.Io.Dir.path.join(allocator, &.{ root_path, "watch_vault" });
+    defer allocator.free(vault_abs);
+    const db_path = try std.Io.Dir.path.join(allocator, &.{ root_path, "watch_laticore.db" });
+    defer allocator.free(db_path);
+
+    var rw_db = try storage.db.Database.open(allocator, db_path, .read_write_create);
+    defer rw_db.close();
+    try rw_db.initSchema();
+
+    const Producer = struct {
+        fn run(dir: std.Io.Dir, task_io: std.Io) anyerror!void {
+            // Wait 40 ms for baseline sync + NT watch arming.
+            try task_io.sleep(.fromMilliseconds(40), .awake);
+
+            // 3 rapid excluded-directory noise writes (must be ignored without triggering sync).
+            try writeVaultFixtureFile(dir, task_io, ".obsidian/workspace.json", "{\"edit\":1}");
+            try writeVaultFixtureFile(dir, task_io, "00_Inbox/ignored.md", "# Ignored Inbox Burst 1\n");
+            try writeVaultFixtureFile(dir, task_io, ".obsidian/workspace.json", "{\"edit\":2}");
+
+            // Rapid 3-file burst (doc1 edit, doc2 create, doc3 create) within 30 ms -> coalesced into 1 ACID sync!
+            try writeVaultFixtureFile(
+                dir,
+                task_io,
+                "01_Projects/p1/doc1.md",
+                \\---
+                \\id: doc1
+                \\title: Doc 1 Burst Updated
+                \\visibility: private
+                \\---
+                \\# Doc 1 Burst Updated
+                \\
+                \\Obsidian autosave burst token_watch_burst_doc1.
+                ,
+            );
+            try task_io.sleep(.fromMilliseconds(10), .awake);
+            try writeVaultFixtureFile(
+                dir,
+                task_io,
+                "01_Projects/p1/doc2.md",
+                \\---
+                \\id: doc2
+                \\title: Doc 2 Created
+                \\visibility: public
+                \\---
+                \\# Doc 2 Created
+                \\
+                \\Burst created file token_watch_burst_doc2.
+                ,
+            );
+            try task_io.sleep(.fromMilliseconds(10), .awake);
+            try writeVaultFixtureFile(
+                dir,
+                task_io,
+                "01_Projects/p1/doc3.md",
+                \\---
+                \\id: doc3
+                \\title: Doc 3 Created
+                \\visibility: public
+                \\---
+                \\# Doc 3 Created
+                \\
+                \\Burst created file token_watch_burst_doc3.
+                ,
+            );
+        }
+    };
+
+    var producer_future = try io.concurrent(Producer.run, .{ vault_dir, io });
+    defer _ = producer_future.cancel(io) catch {};
+
+    const watch_stats = try indexer.watch_win.watchVault(&rw_db, allocator, io, .{
+        .sync_options = .{ .vault_path = vault_abs },
+        .debounce_ms = 180,
+        .run_initial_sync = true,
+        .max_triggered_syncs = 1,
+        .max_idle_wait_ms = 3000,
+    });
+
+    try producer_future.await(io);
+
+    try std.testing.expect(watch_stats.initial_sync_ran);
+    try std.testing.expectEqual(@as(u32, 1), watch_stats.triggered_sync_runs);
+    try std.testing.expect(watch_stats.ignored_noise_events >= 1);
+
+    const counts = try storage.graph_repo.getLatticeCounts(&rw_db);
+    try std.testing.expectEqual(@as(u32, 3), counts.nodes_total);
+    try std.testing.expectEqual(@as(u32, 2), counts.nodes_public);
+
+    const doc1_hits = try storage.search_repo.searchHybridAlloc(&rw_db, allocator, .{
+        .query_text = "token_watch_burst_doc1",
+        .mode = .lexical,
+        .only_public = false,
+    });
+    defer storage.search_repo.freeSearchHits(allocator, doc1_hits);
+    try std.testing.expectEqual(@as(usize, 1), doc1_hits.len);
+
+    const doc3_hits = try storage.search_repo.searchHybridAlloc(&rw_db, allocator, .{
+        .query_text = "token_watch_burst_doc3",
+        .mode = .lexical,
+        .only_public = true,
+    });
+    defer storage.search_repo.freeSearchHits(allocator, doc3_hits);
+    try std.testing.expectEqual(@as(usize, 1), doc3_hits.len);
+
+    const inbox_hits = try storage.search_repo.searchHybridAlloc(&rw_db, allocator, .{
+        .query_text = "token_watch_ignored_inbox_001",
+        .mode = .lexical,
+        .only_public = false,
+    });
+    defer storage.search_repo.freeSearchHits(allocator, inbox_hits);
+    try std.testing.expectEqual(@as(usize, 0), inbox_hits.len);
+
+    try storage.search_repo.integrityCheckFts(&rw_db);
 }
